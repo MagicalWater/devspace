@@ -43,6 +43,10 @@ import {
   runShellTool,
   writeFileTool,
 } from "./pi-tools.js";
+import {
+  executorScopedWrapperPath,
+  invokeExecutorTool,
+} from "./executor-tools.js";
 import { SingleUserOAuthProvider } from "./oauth-provider.js";
 import {
   McpSessionRegistry,
@@ -97,6 +101,13 @@ interface RunningServer {
 type ToolContent =
   | { type: "text"; text: string }
   | { type: "image"; data: string; mimeType: string };
+
+const EXECUTOR_CALL_ANNOTATIONS = {
+  readOnlyHint: false,
+  destructiveHint: true,
+  idempotentHint: false,
+  openWorldHint: true,
+};
 
 interface WorkspaceAppManifestEntry {
   file: string;
@@ -194,9 +205,12 @@ function serverInstructions(config: ServerConfig): string {
     config.widgets === "changes"
       ? " If the turn successfully modifies files by creating, editing, overwriting, deleting, moving, or applying patches, call show_changes exactly once for that workspace after the final related file change and before your final response so the user can inspect the aggregate diff for that turn. Do not call it after every individual file change; do not skip it because individual file-change tools already returned diffs."
       : "";
+  const executorInstruction = executorScopedWrapperPath()
+    ? " For an already-configured downstream Executor integration, use call_executor_tool when its MCP result may contain images; do not route media-bearing calls through exec_command/bash because shell stdout destroys MCP content typing. Keep Executor discovery and administrative operations on the governed repository workflow instead of call_executor_tool."
+    : "";
 
   if (config.toolMode === "codex") {
-    return `Use DevSpace as a local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree and reuse its workspaceId. Use ${toolNames.read} for direct file reads, apply_patch for all file modifications, exec_command for inspection, tests, builds, and other commands, and write_stdin to poll or interact with running processes. Follow instructions returned by ${toolNames.openWorkspace}; read applicable instruction and skill files before working in their scope.${artifactInstruction}${showChangesInstruction}`;
+    return `Use DevSpace as a local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree and reuse its workspaceId. Use ${toolNames.read} for direct file reads, apply_patch for all file modifications, exec_command for inspection, tests, builds, and other commands, and write_stdin to poll or interact with running processes. Follow instructions returned by ${toolNames.openWorkspace}; read applicable instruction and skill files before working in their scope.${executorInstruction}${artifactInstruction}${showChangesInstruction}`;
   }
 
   const inspection = config.toolMode !== "full"
@@ -209,7 +223,7 @@ function serverInstructions(config: ServerConfig): string {
 
   const agentsMd = `Follow instructions returned by ${toolNames.openWorkspace}. Before working under a path listed in availableAgentsFiles, use ${toolNames.read} to inspect that instruction file and follow it. `;
 
-  return `Use DevSpace as a local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree to obtain a workspaceId. Reuse that same workspaceId for all later file, search, edit, write, show-changes, and shell tools in that folder; do not call ${toolNames.openWorkspace} again unless switching folders/worktrees, changing checkout/worktree mode, the workspaceId is rejected as unknown, or the user explicitly asks to reopen. ${agentsMd}${skills}${inspection}Prefer ${toolNames.edit} for targeted modifications, ${toolNames.write} only for new files or complete rewrites, and ${toolNames.shell} for tests, builds, git inspection, package scripts, and commands that are better executed by the shell. Do not create or modify files with ${toolNames.shell}; avoid shell redirection, heredocs, tee, sed -i, perl -i, node/python/ruby scripts, or any command whose purpose is to write project files.${artifactInstruction}${showChangesInstruction}`;
+  return `Use DevSpace as a local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree to obtain a workspaceId. Reuse that same workspaceId for all later file, search, edit, write, show-changes, and shell tools in that folder; do not call ${toolNames.openWorkspace} again unless switching folders/worktrees, changing checkout/worktree mode, the workspaceId is rejected as unknown, or the user explicitly asks to reopen. ${agentsMd}${skills}${inspection}Prefer ${toolNames.edit} for targeted modifications, ${toolNames.write} only for new files or complete rewrites, and ${toolNames.shell} for tests, builds, git inspection, package scripts, and commands that are better executed by the shell. Do not create or modify files with ${toolNames.shell}; avoid shell redirection, heredocs, tee, sed -i, perl -i, node/python/ruby scripts, or any command whose purpose is to write project files.${executorInstruction}${artifactInstruction}${showChangesInstruction}`;
 }
 
 function formatVisibleAgent(agent: {
@@ -547,6 +561,77 @@ function processToolResponse(
       outputTruncated: snapshot.outputTruncated,
     },
   };
+}
+
+function registerExecutorCallTool(server: McpServer): void {
+  if (!executorScopedWrapperPath()) return;
+
+  registerAppTool(
+    server,
+    "call_executor_tool",
+    {
+      title: "Call Executor integration tool",
+      description:
+        "Call one already-configured downstream Executor integration through the governed production scope while preserving MCP text and image content. Use the exact full downstream path returned by Executor discovery, for example pencil.user.desktop.browser. This adapter rejects executor.* administrative tools. Prefer it over exec_command when downstream image content must remain visible to the model.",
+      inputSchema: {
+        path: z
+          .string()
+          .min(1)
+          .describe("Exact full downstream Executor tool path, including integration, owner, connection, and tool."),
+        arguments: z
+          .record(z.string(), z.unknown())
+          .optional()
+          .describe("Optional JSON object matching the downstream tool schema."),
+        timeoutMs: z
+          .number()
+          .int()
+          .min(1_000)
+          .max(600_000)
+          .optional()
+          .describe("Maximum downstream call duration in milliseconds. Defaults to 600000."),
+      },
+      outputSchema: {
+        result: z.string(),
+        contentTypes: z.array(z.enum(["text", "image"])),
+        imageCount: z.number().int().nonnegative(),
+      },
+      _meta: {},
+      annotations: EXECUTOR_CALL_ANNOTATIONS,
+    },
+    async ({ path, arguments: toolArguments, timeoutMs }) => {
+      try {
+        const response = await invokeExecutorTool({
+          path,
+          arguments: toolArguments,
+          timeoutMs,
+        });
+        const result = contentText(response.content);
+        const contentTypes = response.content.map((item) => item.type);
+        const imageCount = response.content.filter((item) => item.type === "image").length;
+
+        return {
+          content: response.content,
+          isError: response.isError,
+          structuredContent: {
+            result,
+            contentTypes,
+            imageCount,
+          },
+        };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return {
+          isError: true,
+          content: [textBlock(message)],
+          structuredContent: {
+            result: message,
+            contentTypes: ["text" as const],
+            imageCount: 0,
+          },
+        };
+      }
+    },
+  );
 }
 
 function registerCodexProcessTools(
@@ -1605,6 +1690,8 @@ function createMcpServer(
   if (config.toolMode === "codex") {
     registerCodexProcessTools(server, config, workspaces, processSessions);
   }
+
+  registerExecutorCallTool(server);
 
   if (config.artifactsEnabled && isArtifactDownloadSupportedPlatform()) {
     registerArtifactTools(server, {
