@@ -1,10 +1,12 @@
-import { spawn } from "node:child_process";
-import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-const MAX_EXECUTOR_OUTPUT_BYTES = 64 * 1024 * 1024;
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+
 const DEFAULT_EXECUTOR_TIMEOUT_MS = 10 * 60 * 1_000;
+const EXECUTOR_TOOL_ERROR_PREFIX = "__DEVSPACE_EXECUTOR_TOOL_ERROR__:";
 
 export type ExecutorToolContent =
   | { type: "text"; text: string }
@@ -30,6 +32,85 @@ interface ExecutorCliEnvelope {
     code?: unknown;
     message?: unknown;
   };
+}
+
+interface ExecutorDaemonManifest {
+  scopeDir?: unknown;
+  connection?: {
+    apiBaseUrl?: unknown;
+    auth?: {
+      kind?: unknown;
+      token?: unknown;
+    };
+  };
+}
+
+export interface ExecutorMcpConnection {
+  url: URL;
+  token: string;
+}
+
+function normalizeScopePath(scopePath: string): string {
+  const resolved = path.resolve(scopePath);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+export function parseExecutorDaemonManifest(
+  manifest: ExecutorDaemonManifest,
+  expectedScope: string,
+): ExecutorMcpConnection {
+  const manifestScope = typeof manifest.scopeDir === "string"
+    ? normalizeScopePath(manifest.scopeDir)
+    : undefined;
+  if (!manifestScope || manifestScope !== normalizeScopePath(expectedScope)) {
+    throw new Error("Executor daemon manifest scope does not match the governed production scope.");
+  }
+
+  const rawUrl = manifest.connection?.apiBaseUrl;
+  if (typeof rawUrl !== "string" || rawUrl.length === 0) {
+    throw new Error("Executor daemon manifest is missing the API base URL.");
+  }
+  const url = new URL(rawUrl);
+  const host = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (!(["127.0.0.1", "localhost", "::1"].includes(host))) {
+    throw new Error("Executor daemon MCP endpoint must use an exact loopback host.");
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new Error("Executor daemon MCP endpoint must use HTTP or HTTPS.");
+  }
+
+  const authKind = manifest.connection?.auth?.kind;
+  const token = manifest.connection?.auth?.token;
+  if (authKind !== "bearer" || typeof token !== "string" || token.length === 0) {
+    throw new Error("Executor daemon manifest is missing bearer authentication.");
+  }
+
+  return {
+    url: new URL("/mcp", url),
+    token,
+  };
+}
+
+export function buildExecutorMcpExecuteCode(
+  toolPath: string,
+  toolArguments?: Record<string, unknown>,
+): string {
+  parseExecutorToolPath(toolPath);
+  const pathLiteral = JSON.stringify(toolPath);
+  const argsLiteral = JSON.stringify(toolArguments ?? {});
+  return [
+    `const result = await tools[${pathLiteral}](${argsLiteral});`,
+    "if (!result.ok) {",
+    `  emit({ type: "text", text: ${JSON.stringify(EXECUTOR_TOOL_ERROR_PREFIX)} + JSON.stringify(result.error) });`,
+    "  return;",
+    "}",
+    "const content = result.data?.content;",
+    "if (Array.isArray(content)) {",
+    "  for (const item of content) emit(item);",
+    "} else {",
+    "  emit({ type: \"text\", text: JSON.stringify(result.data, null, 2) });",
+    "}",
+  ].join("\n");
 }
 
 export function executorScopedWrapperPath(
@@ -83,6 +164,36 @@ function mapContentItem(item: unknown): ExecutorToolContent {
   throw new Error(`Unsupported Executor MCP content type: ${String(candidate.type ?? "unknown")}`);
 }
 
+export function mapExecutorMcpExecuteResult(content: unknown[]): ExecutorToolCallResult {
+  const mapped = content.map(mapContentItem);
+  if (
+    mapped.length === 1
+    && mapped[0]?.type === "text"
+    && mapped[0].text.startsWith(EXECUTOR_TOOL_ERROR_PREFIX)
+  ) {
+    try {
+      const parsed = JSON.parse(
+        mapped[0].text.slice(EXECUTOR_TOOL_ERROR_PREFIX.length),
+      ) as ExecutorCliEnvelope["error"];
+      if (parsed && typeof parsed === "object") {
+        const code = typeof parsed.code === "string"
+          ? parsed.code
+          : "executor_tool_error";
+        const message = typeof parsed.message === "string"
+          ? parsed.message
+          : "Executor tool call failed.";
+        return {
+          isError: true,
+          content: [{ type: "text", text: `${code}: ${message}` }],
+        };
+      }
+    } catch {
+      // Ordinary text output can legitimately contain non-JSON content.
+    }
+  }
+  return { content: mapped };
+}
+
 export function parseExecutorCliOutput(stdout: string): ExecutorToolCallResult {
   const trimmed = stdout.trim();
   if (!trimmed) {
@@ -116,66 +227,6 @@ export function parseExecutorCliOutput(stdout: string): ExecutorToolCallResult {
   };
 }
 
-async function collectProcessOutput(
-  command: string,
-  args: string[],
-  cwd: string,
-  timeoutMs: number,
-): Promise<{ stdout: string; stderr: string; exitCode: number | null }> {
-  return await new Promise((resolve, reject) => {
-    const child = spawn(command, args, {
-      cwd,
-      env: process.env,
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const stdout: Buffer[] = [];
-    const stderr: Buffer[] = [];
-    let totalBytes = 0;
-    let settled = false;
-    const timer = setTimeout(() => {
-      child.kill();
-      if (!settled) {
-        settled = true;
-        reject(new Error("Executor tool call timed out."));
-      }
-    }, timeoutMs);
-    timer.unref();
-
-    const consume = (target: Buffer[]) => (chunk: Buffer) => {
-      totalBytes += chunk.length;
-      if (totalBytes > MAX_EXECUTOR_OUTPUT_BYTES) {
-        child.kill();
-        if (!settled) {
-          settled = true;
-          reject(new Error("Executor tool result exceeded the bridge output limit."));
-        }
-        return;
-      }
-      target.push(chunk);
-    };
-
-    child.stdout.on("data", consume(stdout));
-    child.stderr.on("data", consume(stderr));
-    child.once("error", (error) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      reject(error);
-    });
-    child.once("close", (exitCode) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({
-        stdout: Buffer.concat(stdout).toString("utf8"),
-        stderr: Buffer.concat(stderr).toString("utf8"),
-        exitCode,
-      });
-    });
-  });
-}
-
 export async function invokeExecutorTool(
   input: ExecutorToolCallInput,
   env: NodeJS.ProcessEnv = process.env,
@@ -187,28 +238,52 @@ export async function invokeExecutorTool(
     );
   }
   await access(wrapper);
-  const segments = parseExecutorToolPath(input.path);
+  parseExecutorToolPath(input.path);
   const scope = path.resolve(env.EXECUTOR_SCOPE_DIR!);
-  const tempDir = await mkdtemp(path.join(os.tmpdir(), "devspace-executor-call-"));
   const timeoutMs = input.timeoutMs ?? DEFAULT_EXECUTOR_TIMEOUT_MS;
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1_000 || timeoutMs > DEFAULT_EXECUTOR_TIMEOUT_MS) {
     throw new Error("Executor tool timeout must be between 1000 and 600000 milliseconds.");
   }
 
-  try {
-    const args = ["-NoProfile", "-File", wrapper, "call", ...segments];
-    if (input.arguments !== undefined) {
-      const inputPath = path.join(tempDir, "arguments.json");
-      await writeFile(inputPath, JSON.stringify(input.arguments), { encoding: "utf8", mode: 0o600 });
-      args.push(`@${inputPath}`);
-    }
+  const manifestPath = path.join(os.homedir(), ".executor", "server-control", "server.json");
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as ExecutorDaemonManifest;
+  const connection = parseExecutorDaemonManifest(manifest, scope);
+  const transport = new StreamableHTTPClientTransport(connection.url, {
+    requestInit: {
+      headers: {
+        Authorization: `Bearer ${connection.token}`,
+      },
+    },
+  });
+  const client = new Client({
+    name: "devspace-executor-adapter",
+    version: "1.0.0",
+  });
 
-    const result = await collectProcessOutput("pwsh", args, scope, timeoutMs);
-    if (result.exitCode !== 0) {
-      throw new Error(`Governed Executor call exited with code ${result.exitCode ?? "unknown"}.`);
+  try {
+    await client.connect(transport);
+    const result = await client.callTool(
+      {
+        name: "execute",
+        arguments: {
+          code: buildExecutorMcpExecuteCode(input.path, input.arguments),
+        },
+      },
+      undefined,
+      {
+        timeout: timeoutMs,
+        maxTotalTimeout: timeoutMs,
+      },
+    );
+    if (!Array.isArray(result.content)) {
+      throw new Error("Executor MCP execute returned an invalid content payload.");
     }
-    return parseExecutorCliOutput(result.stdout);
+    const mapped = mapExecutorMcpExecuteResult(result.content);
+    return {
+      content: mapped.content,
+      isError: result.isError === true || mapped.isError === true ? true : undefined,
+    };
   } finally {
-    await rm(tempDir, { recursive: true, force: true });
+    await client.close().catch(() => undefined);
   }
 }

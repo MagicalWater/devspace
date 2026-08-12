@@ -3,7 +3,10 @@ import path from "node:path";
 import test from "node:test";
 
 import {
+  buildExecutorMcpExecuteCode,
+  mapExecutorMcpExecuteResult,
   executorScopedWrapperPath,
+  parseExecutorDaemonManifest,
   parseExecutorCliOutput,
   parseExecutorToolPath,
 } from "./executor-tools.js";
@@ -79,5 +82,77 @@ test("executor adapter keeps approval handoff text readable", () => {
       type: "text",
       text: "Execution paused: approve in browser: http://localhost:4788/resume/test",
     }],
+  });
+});
+
+test("executor MCP manifest accepts only the governed loopback daemon for this scope", () => {
+  const scope = path.resolve("bridge-scope");
+  const parsed = parseExecutorDaemonManifest({
+    scopeDir: scope,
+    connection: {
+      apiBaseUrl: "http://127.0.0.1:4788",
+      auth: { kind: "bearer", token: "secret-token" },
+    },
+  }, scope);
+
+  assert.equal(parsed.url.href, "http://127.0.0.1:4788/mcp");
+  assert.equal(parsed.token, "secret-token");
+  assert.throws(
+    () => parseExecutorDaemonManifest({
+      scopeDir: scope,
+      connection: {
+        apiBaseUrl: "https://executor.example.com",
+        auth: { kind: "bearer", token: "secret-token" },
+      },
+    }, scope),
+    /loopback/,
+  );
+  assert.throws(
+    () => parseExecutorDaemonManifest({
+      scopeDir: path.resolve("other-scope"),
+      connection: {
+        apiBaseUrl: "http://127.0.0.1:4788",
+        auth: { kind: "bearer", token: "secret-token" },
+      },
+    }, scope),
+    /scope/,
+  );
+});
+
+test("executor MCP execute code emits native content and serializes ordinary data as text", () => {
+  const code = buildExecutorMcpExecuteCode(
+    "chatgpt-web-image.org.default.generate_chatgpt_web_image",
+    { prompt: "apple" },
+  );
+  assert.match(code, /tools\["chatgpt-web-image\.org\.default\.generate_chatgpt_web_image"\]/);
+  assert.match(code, /for \(const item of content\) emit\(item\)/);
+  assert.match(code, /JSON\.stringify\(result\.data, null, 2\)/);
+  assert.match(code, /__DEVSPACE_EXECUTOR_TOOL_ERROR__:/);
+});
+
+test("executor MCP adapter preserves downstream tool errors as MCP tool errors", () => {
+  const result = mapExecutorMcpExecuteResult([
+    {
+      type: "text",
+      text: `__DEVSPACE_EXECUTOR_TOOL_ERROR__:${JSON.stringify({
+          code: "mcp_tool_error",
+          message: "invalid input",
+      })}`,
+    },
+  ]);
+
+  assert.deepEqual(result, {
+    isError: true,
+    content: [{ type: "text", text: "mcp_tool_error: invalid input" }],
+  });
+});
+
+test("executor MCP adapter does not reinterpret successful JSON text as an error", () => {
+  const text = JSON.stringify({
+    ok: false,
+    error: { code: "business_state", message: "ordinary payload" },
+  });
+  assert.deepEqual(mapExecutorMcpExecuteResult([{ type: "text", text }]), {
+    content: [{ type: "text", text }],
   });
 });
