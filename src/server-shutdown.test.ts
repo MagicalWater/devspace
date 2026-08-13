@@ -95,3 +95,41 @@ await assert.rejects(
   ),
   httpCloseError,
 );
+
+let forcedConnectionCloseCount = 0;
+let finishBoundedHttpClose: (() => void) | undefined;
+const boundedStartedAt = Date.now();
+await shutdownHttpServer(
+  {
+    close(callback: (error?: Error) => void) {
+      finishBoundedHttpClose = () => callback();
+    },
+    closeAllConnections() {
+      forcedConnectionCloseCount += 1;
+      finishBoundedHttpClose?.();
+    },
+  },
+  async () => {},
+  { httpDrainTimeoutMs: 25 },
+);
+assert.equal(forcedConnectionCloseCount, 1);
+assert.equal(
+  Date.now() - boundedStartedAt < 500,
+  true,
+  "shutdown must bound an active HTTP response that never drains on its own",
+);
+
+const applicationCloseError = new Error("application close failed");
+await assert.rejects(
+  shutdownHttpServer(
+    {
+      close(callback: (error?: Error) => void) {
+        callback();
+      },
+    },
+    async () => {
+      throw applicationCloseError;
+    },
+  ),
+  applicationCloseError,
+);
