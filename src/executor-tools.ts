@@ -4,8 +4,10 @@ import path from "node:path";
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { Agent, fetch as undiciFetch } from "undici";
 
 const DEFAULT_EXECUTOR_TIMEOUT_MS = 10 * 60 * 1_000;
+const EXECUTOR_TRANSPORT_TIMEOUT_MARGIN_MS = 5_000;
 const EXECUTOR_TOOL_ERROR_PREFIX = "__DEVSPACE_EXECUTOR_TOOL_ERROR__:";
 
 export type ExecutorToolContent =
@@ -48,6 +50,56 @@ interface ExecutorDaemonManifest {
 export interface ExecutorMcpConnection {
   url: URL;
   token: string;
+}
+
+interface ExecutorTransportDispatcher {
+  close(): Promise<void> | void;
+}
+
+interface ExecutorTransportFetchDependencies {
+  createDispatcher?: (options: {
+    headersTimeout: number;
+    bodyTimeout: number;
+  }) => ExecutorTransportDispatcher;
+  fetch?: (
+    input: string | URL,
+    init?: RequestInit & { dispatcher?: ExecutorTransportDispatcher },
+  ) => Promise<Response>;
+}
+
+export function createExecutorTransportFetch(
+  toolTimeoutMs: number,
+  dependencies: ExecutorTransportFetchDependencies = {},
+): {
+  fetch: typeof globalThis.fetch;
+  close: () => Promise<void>;
+} {
+  const httpTimeoutMs = toolTimeoutMs + EXECUTOR_TRANSPORT_TIMEOUT_MARGIN_MS;
+  const dispatcher = dependencies.createDispatcher?.({
+    headersTimeout: httpTimeoutMs,
+    bodyTimeout: httpTimeoutMs,
+  }) ?? new Agent({
+    headersTimeout: httpTimeoutMs,
+    bodyTimeout: httpTimeoutMs,
+  });
+  const baseFetch = dependencies.fetch ?? (async (input, init) => {
+    return await undiciFetch(input, {
+      ...init,
+      dispatcher,
+    } as Parameters<typeof undiciFetch>[1]) as unknown as Response;
+  });
+
+  return {
+    fetch: (async (input, init) => {
+      return await baseFetch(input instanceof URL ? input : String(input), {
+        ...init,
+        dispatcher,
+      });
+    }) as typeof globalThis.fetch,
+    close: async () => {
+      await dispatcher.close();
+    },
+  };
 }
 
 function normalizeScopePath(scopePath: string): string {
@@ -248,7 +300,9 @@ export async function invokeExecutorTool(
   const manifestPath = path.join(os.homedir(), ".executor", "server-control", "server.json");
   const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as ExecutorDaemonManifest;
   const connection = parseExecutorDaemonManifest(manifest, scope);
+  const transportFetch = createExecutorTransportFetch(timeoutMs);
   const transport = new StreamableHTTPClientTransport(connection.url, {
+    fetch: transportFetch.fetch,
     requestInit: {
       headers: {
         Authorization: `Bearer ${connection.token}`,
@@ -285,5 +339,6 @@ export async function invokeExecutorTool(
     };
   } finally {
     await client.close().catch(() => undefined);
+    await transportFetch.close().catch(() => undefined);
   }
 }

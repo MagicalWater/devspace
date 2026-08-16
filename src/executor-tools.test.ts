@@ -4,12 +4,39 @@ import test from "node:test";
 
 import {
   buildExecutorMcpExecuteCode,
+  createExecutorTransportFetch,
   mapExecutorMcpExecuteResult,
   executorScopedWrapperPath,
   parseExecutorDaemonManifest,
   parseExecutorCliOutput,
   parseExecutorToolPath,
 } from "./executor-tools.js";
+
+test("executor transport fetch extends HTTP timeouts beyond the MCP tool deadline", async () => {
+  const calls: Array<{ input: unknown; init: Record<string, unknown> | undefined }> = [];
+  let closed = false;
+  const transport = createExecutorTransportFetch(600_000, {
+    createDispatcher(options) {
+      assert.equal(options.headersTimeout, 605_000);
+      assert.equal(options.bodyTimeout, 605_000);
+      return {
+        async close() {
+          closed = true;
+        },
+      };
+    },
+    async fetch(input, init) {
+      calls.push({ input, init: init as Record<string, unknown> | undefined });
+      return new Response("ok");
+    },
+  });
+
+  await transport.fetch("http://127.0.0.1:4788/mcp", { method: "POST" });
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0]?.init?.dispatcher);
+  await transport.close();
+  assert.equal(closed, true);
+});
 
 test("executor adapter is enabled only for the governed production scope", () => {
   assert.equal(executorScopedWrapperPath({}), undefined);
