@@ -148,10 +148,10 @@ test("executor MCP manifest accepts only the governed loopback daemon for this s
 
 test("executor MCP execute code emits native content and serializes ordinary data as text", () => {
   const code = buildExecutorMcpExecuteCode(
-    "chatgpt-web-image.org.default.generate_chatgpt_web_image",
+    "chatgpt-web-generation.org.default.generate_chatgpt_web_generation",
     { prompt: "apple" },
   );
-  assert.match(code, /tools\["chatgpt-web-image\.org\.default\.generate_chatgpt_web_image"\]/);
+  assert.match(code, /tools\["chatgpt-web-generation\.org\.default\.generate_chatgpt_web_generation"\]/);
   assert.match(code, /for \(const item of content\) emit\(item\)/);
   assert.match(code, /JSON\.stringify\(result\.data, null, 2\)/);
   assert.match(code, /__DEVSPACE_EXECUTOR_TOOL_ERROR__:/);
