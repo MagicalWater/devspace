@@ -213,5 +213,26 @@ try {
     assert.match(resizedPty.output, /columns:120/);
   }
 } finally {
-  manager.shutdown();
+  const shutdown = manager.shutdown();
+  assert.ok(
+    shutdown instanceof Promise,
+    "process-session shutdown must expose awaitable completion truth",
+  );
+  await shutdown;
 }
+
+const shutdownManager = new ProcessSessionManager();
+const shutdownSession = await shutdownManager.start({
+  workspaceId: "workspace-shutdown",
+  cwd: process.cwd(),
+  command: `${node} -e "setInterval(() => {}, 1000)"`,
+  yieldTimeMs: 10,
+});
+assert.equal(shutdownSession.running, true);
+assert.ok(shutdownSession.sessionId);
+const shutdownResults = await shutdownManager.shutdown();
+assert.deepEqual(shutdownResults, [{
+  sessionId: shutdownSession.sessionId,
+  runningAtShutdown: true,
+  converged: true,
+}]);

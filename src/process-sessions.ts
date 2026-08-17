@@ -9,6 +9,7 @@ const MAX_POLL_YIELD_MS = 110_000;
 const DEFAULT_MAX_OUTPUT_TOKENS = 10_000;
 const DEFAULT_BUFFER_CHARACTERS = 1_000_000;
 const COMPLETED_SESSION_TTL_MS = 5 * 60 * 1_000;
+const PROCESS_SESSION_SHUTDOWN_TIMEOUT_MS = 750;
 const DEFAULT_COLUMNS = 80;
 const DEFAULT_ROWS = 24;
 
@@ -42,6 +43,12 @@ export interface ProcessSnapshot {
   exitCode?: number;
   signal?: string;
   wallTimeMs: number;
+}
+
+export interface ProcessSessionShutdownResult {
+  sessionId: number;
+  runningAtShutdown: boolean;
+  converged: boolean;
 }
 
 interface ManagedProcess {
@@ -281,12 +288,37 @@ export class ProcessSessionManager {
     if (session.running) session.process?.kill("SIGTERM");
   }
 
-  shutdown(): void {
-    for (const session of this.sessions.values()) {
-      if (session.cleanupTimer) clearTimeout(session.cleanupTimer);
-      if (session.running) session.process?.kill("SIGTERM");
+  async shutdown(
+    timeoutMs: number = PROCESS_SESSION_SHUTDOWN_TIMEOUT_MS,
+  ): Promise<ProcessSessionShutdownResult[]> {
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+      throw new Error("Process-session shutdown timeout must be non-negative.");
     }
-    this.sessions.clear();
+    const sessions = [...this.sessions.values()];
+    const runningAtShutdown = new Set<number>();
+    for (const session of sessions) {
+      if (session.cleanupTimer) clearTimeout(session.cleanupTimer);
+      if (session.running) {
+        runningAtShutdown.add(session.id);
+        session.process?.kill("SIGTERM");
+      }
+    }
+
+    const deadline = Date.now() + Math.floor(timeoutMs);
+    const results: ProcessSessionShutdownResult[] = [];
+    for (const session of sessions) {
+      if (runningAtShutdown.has(session.id) && session.running) {
+        const remainingMs = Math.max(0, deadline - Date.now());
+        if (remainingMs > 0) await this.waitForExit(session, remainingMs);
+      }
+      results.push({
+        sessionId: session.id,
+        runningAtShutdown: runningAtShutdown.has(session.id),
+        converged: !session.running,
+      });
+      this.sessions.delete(session.id);
+    }
+    return results;
   }
 
   private async waitForExit(session: ProcessSession, yieldTimeMs: number): Promise<void> {

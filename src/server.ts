@@ -1987,9 +1987,17 @@ export function createServer(
         clearInterval(sessionCleanupTimer);
         const results = await transports.closeAll();
         logSessionCloseResults("server_shutdown", results);
-        processSessions.shutdown();
+        const processSessionShutdown = await processSessions.shutdown();
+        const nonConvergedSessions = processSessionShutdown.filter((result) => !result.converged);
         oauthProvider.close();
         workspaceStore.close?.();
+        if (nonConvergedSessions.length > 0) {
+          throw new Error(
+            `Process-session shutdown did not converge for session ids: ${nonConvergedSessions
+              .map((result) => result.sessionId)
+              .join(", ")}.`,
+          );
+        }
       })();
       return closePromise;
     },
