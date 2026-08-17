@@ -46,6 +46,7 @@ import {
 import {
   executorScopedWrapperPath,
   invokeExecutorTool,
+  parseExecutorInternalError,
 } from "./executor-tools.js";
 import { SingleUserOAuthProvider } from "./oauth-provider.js";
 import {
@@ -598,6 +599,8 @@ function registerExecutorCallTool(server: McpServer): void {
         result: z.string(),
         contentTypes: z.array(z.enum(["text", "image"])),
         imageCount: z.number().int().nonnegative(),
+        executorErrorBoundary: z.literal("executor").optional(),
+        executorCorrelationId: z.string().regex(/^[0-9a-f]{8}$/).optional(),
       },
       _meta: {},
       annotations: EXECUTOR_CALL_ANNOTATIONS,
@@ -620,10 +623,17 @@ function registerExecutorCallTool(server: McpServer): void {
             result,
             contentTypes,
             imageCount,
+            ...(response.executorInternalError
+              ? {
+                  executorErrorBoundary: response.executorInternalError.boundary,
+                  executorCorrelationId: response.executorInternalError.correlationId,
+                }
+              : {}),
           },
         };
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
+        const executorInternalError = parseExecutorInternalError(message);
         return {
           isError: true,
           content: [textBlock(message)],
@@ -631,6 +641,12 @@ function registerExecutorCallTool(server: McpServer): void {
             result: message,
             contentTypes: ["text" as const],
             imageCount: 0,
+            ...(executorInternalError
+              ? {
+                  executorErrorBoundary: executorInternalError.boundary,
+                  executorCorrelationId: executorInternalError.correlationId,
+                }
+              : {}),
           },
         };
       }

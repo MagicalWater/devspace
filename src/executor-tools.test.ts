@@ -4,13 +4,125 @@ import test from "node:test";
 
 import {
   buildExecutorMcpExecuteCode,
+  createCancellationAwareExecutorTransport,
   createExecutorTransportFetch,
   mapExecutorMcpExecuteResult,
   executorScopedWrapperPath,
+  parseExecutorInternalError,
   parseExecutorDaemonManifest,
   parseExecutorCliOutput,
   parseExecutorToolPath,
 } from "./executor-tools.js";
+
+test("executor cancellation-aware transport waits for the SDK cancellation send before close", async () => {
+  let releaseCancellation!: () => void;
+  let closed = false;
+  const cancellation = new Promise<void>((resolve) => {
+    releaseCancellation = resolve;
+  });
+  const underlying = {
+    onclose: undefined,
+    onerror: undefined,
+    onmessage: undefined,
+    async start() {},
+    async send(message: unknown) {
+      if (
+        typeof message === "object"
+        && message !== null
+        && "method" in message
+        && message.method === "notifications/cancelled"
+      ) {
+        await cancellation;
+      }
+    },
+    async close() {
+      closed = true;
+    },
+  };
+  const transport = createCancellationAwareExecutorTransport(underlying);
+
+  const send = transport.send({
+    jsonrpc: "2.0",
+    method: "notifications/cancelled",
+    params: { requestId: 1, reason: "timeout" },
+  });
+  let drainSettled = false;
+  const drain = transport.waitForPendingCancellationSends(500).then((result) => {
+    drainSettled = true;
+    return result;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(drainSettled, false);
+  assert.equal(closed, false);
+
+  releaseCancellation();
+  await send;
+  assert.equal(await drain, true);
+  await transport.close();
+  assert.equal(closed, true);
+});
+
+test("executor cancellation-aware transport bounds cancellation drain failure", async () => {
+  const underlying = {
+    onclose: undefined,
+    onerror: undefined,
+    onmessage: undefined,
+    async start() {},
+    async send(message: unknown) {
+      if (
+        typeof message === "object"
+        && message !== null
+        && "method" in message
+        && message.method === "notifications/cancelled"
+      ) {
+        await new Promise(() => undefined);
+      }
+    },
+    async close() {},
+  };
+  const transport = createCancellationAwareExecutorTransport(underlying);
+  void transport.send({
+    jsonrpc: "2.0",
+    method: "notifications/cancelled",
+    params: { requestId: 1, reason: "timeout" },
+  });
+
+  const startedAt = Date.now();
+  assert.equal(await transport.waitForPendingCancellationSends(20), false);
+  assert.ok(Date.now() - startedAt < 500);
+});
+
+test("executor opaque internal errors are attributed only by exact correlation shape", () => {
+  assert.deepEqual(parseExecutorInternalError("Internal tool error [e788498d]"), {
+    boundary: "executor",
+    correlationId: "e788498d",
+  });
+  assert.equal(parseExecutorInternalError("prefix Internal tool error [e788498d]"), undefined);
+  assert.equal(parseExecutorInternalError("Internal tool error [E788498D]"), undefined);
+  assert.equal(parseExecutorInternalError("Internal tool error [e788498]"), undefined);
+});
+
+test("executor MCP result preserves opaque text while attaching Executor attribution", () => {
+  assert.deepEqual(mapExecutorMcpExecuteResult([
+    { type: "text", text: "Internal tool error [e788498d]" },
+  ]), {
+    content: [{ type: "text", text: "Internal tool error [e788498d]" }],
+    executorInternalError: {
+      boundary: "executor",
+      correlationId: "e788498d",
+    },
+  });
+
+  assert.deepEqual(mapExecutorMcpExecuteResult([
+    { type: "text", text: "Error: Internal tool error [8f2d1be4]" },
+  ]), {
+    content: [{ type: "text", text: "Error: Internal tool error [8f2d1be4]" }],
+    executorInternalError: {
+      boundary: "executor",
+      correlationId: "8f2d1be4",
+    },
+  });
+});
 
 test("executor transport fetch extends HTTP timeouts beyond the MCP tool deadline", async () => {
   const calls: Array<{ input: unknown; init: Record<string, unknown> | undefined }> = [];

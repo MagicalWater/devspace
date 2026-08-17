@@ -4,10 +4,12 @@ import path from "node:path";
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { Agent, fetch as undiciFetch } from "undici";
 
 const DEFAULT_EXECUTOR_TIMEOUT_MS = 10 * 60 * 1_000;
 const EXECUTOR_TRANSPORT_TIMEOUT_MARGIN_MS = 5_000;
+const EXECUTOR_CANCELLATION_DRAIN_TIMEOUT_MS = 1_000;
 const EXECUTOR_TOOL_ERROR_PREFIX = "__DEVSPACE_EXECUTOR_TOOL_ERROR__:";
 
 export type ExecutorToolContent =
@@ -23,6 +25,16 @@ export interface ExecutorToolCallInput {
 export interface ExecutorToolCallResult {
   content: ExecutorToolContent[];
   isError?: boolean;
+  executorInternalError?: ExecutorInternalErrorAttribution;
+}
+
+export interface ExecutorInternalErrorAttribution {
+  boundary: "executor";
+  correlationId: string;
+}
+
+export interface CancellationAwareExecutorTransport extends Transport {
+  waitForPendingCancellationSends(timeoutMs: number): Promise<boolean>;
 }
 
 interface ExecutorCliEnvelope {
@@ -100,6 +112,81 @@ export function createExecutorTransportFetch(
       await dispatcher.close();
     },
   };
+}
+
+export function createCancellationAwareExecutorTransport(
+  underlying: Transport,
+): CancellationAwareExecutorTransport {
+  const pendingCancellationSends = new Set<Promise<void>>();
+
+  const wrapped: CancellationAwareExecutorTransport = {
+    get onclose() {
+      return underlying.onclose;
+    },
+    set onclose(handler) {
+      underlying.onclose = handler;
+    },
+    get onerror() {
+      return underlying.onerror;
+    },
+    set onerror(handler) {
+      underlying.onerror = handler;
+    },
+    get onmessage() {
+      return underlying.onmessage;
+    },
+    set onmessage(handler) {
+      underlying.onmessage = handler;
+    },
+    get sessionId() {
+      return underlying.sessionId;
+    },
+    set sessionId(value) {
+      underlying.sessionId = value;
+    },
+    start: async () => {
+      await underlying.start();
+    },
+    send: async (message, options) => {
+      const sendPromise = underlying.send(message, options);
+      if ("method" in message && message.method === "notifications/cancelled") {
+        pendingCancellationSends.add(sendPromise);
+        void sendPromise.then(
+          () => pendingCancellationSends.delete(sendPromise),
+          () => pendingCancellationSends.delete(sendPromise),
+        );
+      }
+      await sendPromise;
+    },
+    close: async () => {
+      await underlying.close();
+    },
+    setProtocolVersion: underlying.setProtocolVersion
+      ? (version) => underlying.setProtocolVersion?.(version)
+      : undefined,
+    waitForPendingCancellationSends: async (timeoutMs) => {
+      if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+        throw new Error("Executor cancellation drain timeout must be zero or greater.");
+      }
+      const pending = [...pendingCancellationSends];
+      if (pending.length === 0) return true;
+      if (timeoutMs === 0) return false;
+
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          Promise.allSettled(pending).then(() => true),
+          new Promise<false>((resolve) => {
+            timer = setTimeout(() => resolve(false), timeoutMs);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    },
+  };
+
+  return wrapped;
 }
 
 function normalizeScopePath(scopePath: string): string {
@@ -192,6 +279,17 @@ export function parseExecutorToolPath(toolPath: string): string[] {
   return segments;
 }
 
+export function parseExecutorInternalError(
+  text: string,
+): ExecutorInternalErrorAttribution | undefined {
+  const match = /^Internal tool error \[([0-9a-f]{8})\]$/.exec(text);
+  if (!match?.[1]) return undefined;
+  return {
+    boundary: "executor",
+    correlationId: match[1],
+  };
+}
+
 function mapContentItem(item: unknown): ExecutorToolContent {
   if (!item || typeof item !== "object") {
     throw new Error("Executor returned an invalid MCP content item.");
@@ -243,7 +341,17 @@ export function mapExecutorMcpExecuteResult(content: unknown[]): ExecutorToolCal
       // Ordinary text output can legitimately contain non-JSON content.
     }
   }
-  return { content: mapped };
+  const text = mapped.length === 1 && mapped[0]?.type === "text"
+    ? mapped[0].text
+    : undefined;
+  const executorInternalError = text
+    ? parseExecutorInternalError(text)
+      ?? (text.startsWith("Error: ") ? parseExecutorInternalError(text.slice("Error: ".length)) : undefined)
+    : undefined;
+  return {
+    content: mapped,
+    ...(executorInternalError ? { executorInternalError } : {}),
+  };
 }
 
 export function parseExecutorCliOutput(stdout: string): ExecutorToolCallResult {
@@ -301,7 +409,7 @@ export async function invokeExecutorTool(
   const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as ExecutorDaemonManifest;
   const connection = parseExecutorDaemonManifest(manifest, scope);
   const transportFetch = createExecutorTransportFetch(timeoutMs);
-  const transport = new StreamableHTTPClientTransport(connection.url, {
+  const rawTransport = new StreamableHTTPClientTransport(connection.url, {
     fetch: transportFetch.fetch,
     requestInit: {
       headers: {
@@ -309,6 +417,7 @@ export async function invokeExecutorTool(
       },
     },
   });
+  const transport = createCancellationAwareExecutorTransport(rawTransport);
   const client = new Client({
     name: "devspace-executor-adapter",
     version: "1.0.0",
@@ -336,8 +445,12 @@ export async function invokeExecutorTool(
     return {
       content: mapped.content,
       isError: result.isError === true || mapped.isError === true ? true : undefined,
+      ...(mapped.executorInternalError ? { executorInternalError: mapped.executorInternalError } : {}),
     };
   } finally {
+    await transport
+      .waitForPendingCancellationSends(EXECUTOR_CANCELLATION_DRAIN_TIMEOUT_MS)
+      .catch(() => false);
     await client.close().catch(() => undefined);
     await transportFetch.close().catch(() => undefined);
   }
