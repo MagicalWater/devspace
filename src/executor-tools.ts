@@ -257,7 +257,7 @@ export function executorScopedWrapperPath(
 ): string | undefined {
   const scope = env.EXECUTOR_SCOPE_DIR?.trim();
   if (!scope || env.EXECUTOR_DATA_DIR?.trim()) return undefined;
-  return path.join(path.resolve(scope), "scripts", "invoke-executor-scoped.ps1");
+  return path.join(path.resolve(scope), "scripts", "executor", "invoke-executor-scoped.ps1");
 }
 
 export function parseExecutorToolPath(toolPath: string): string[] {

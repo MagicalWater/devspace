@@ -155,7 +155,7 @@ test("executor adapter is enabled only for the governed production scope", () =>
   const scope = path.resolve("bridge-scope");
   assert.equal(
     executorScopedWrapperPath({ EXECUTOR_SCOPE_DIR: scope }),
-    path.join(scope, "scripts", "invoke-executor-scoped.ps1"),
+    path.join(scope, "scripts", "executor", "invoke-executor-scoped.ps1"),
   );
   assert.equal(
     executorScopedWrapperPath({
