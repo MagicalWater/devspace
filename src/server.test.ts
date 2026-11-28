@@ -16,6 +16,45 @@ import { WorkspaceRegistry } from "./workspaces.js";
 
 const execFileAsync = promisify(execFile);
 
+test("Executor image projection schema is opt-in and the handler retains the error boundary", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "devspace-executor-contract-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const previousScope = process.env.EXECUTOR_SCOPE_DIR;
+  const previousDataDir = process.env.EXECUTOR_DATA_DIR;
+  process.env.EXECUTOR_SCOPE_DIR = root;
+  delete process.env.EXECUTOR_DATA_DIR;
+  try {
+    const context = await fixture(t);
+    const { tools } = await context.client.listTools();
+    const tool = tools.find((entry) => entry.name === "call_executor_tool");
+    assert.ok(tool);
+    const imageFlag = tool.inputSchema.properties?.includeImageContent;
+    assert.ok(imageFlag && "type" in imageFlag);
+    assert.equal(imageFlag.type, "boolean");
+    assert.ok(!tool.inputSchema.required?.includes("includeImageContent"));
+    assert.ok(tool.outputSchema?.properties?.imageContent);
+    assert.ok(tool.outputSchema?.properties?.imageContentOmissionReason);
+    assert.ok(!tool.outputSchema?.required?.includes("imageContent"));
+    // No wrapper exists in this isolated scope: the handler must fail before
+    // reading a real daemon manifest or contacting a downstream integration.
+    const result = await context.client.callTool({
+      name: "call_executor_tool",
+      arguments: { path: "fixture.org.default.read", includeImageContent: true },
+    });
+    assert.equal(result.isError, true);
+    const structured = structuredContent(result);
+    assert.equal(structured.imageCount, 0);
+    assert.deepEqual(structured.contentTypes, ["text"]);
+    assert.equal(structured.imageContent, undefined);
+    assert.equal(structured.imageContentOmissionReason, undefined);
+  } finally {
+    if (previousScope === undefined) delete process.env.EXECUTOR_SCOPE_DIR;
+    else process.env.EXECUTOR_SCOPE_DIR = previousScope;
+    if (previousDataDir === undefined) delete process.env.EXECUTOR_DATA_DIR;
+    else process.env.EXECUTOR_DATA_DIR = previousDataDir;
+  }
+});
+
 test("open_workspace keeps lifecycle flags out of model output and preserves complete card metadata", async (t) => {
   const context = await fixture(t);
   const first = await callOpen(context.client, context.project, "chat-1");

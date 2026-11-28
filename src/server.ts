@@ -47,6 +47,7 @@ import {
   executorScopedWrapperPath,
   invokeExecutorTool,
   parseExecutorInternalError,
+  projectExecutorImageContent,
 } from "./executor-tools.js";
 import { SingleUserOAuthProvider } from "./oauth-provider.js";
 import {
@@ -594,18 +595,27 @@ function registerExecutorCallTool(server: McpServer): void {
           .max(600_000)
           .optional()
           .describe("Maximum downstream call duration in milliseconds. Defaults to 600000."),
+        includeImageContent: z.boolean().optional().describe(
+          "Also return the original native image blocks in structured output for hosts that only expose structured results.",
+        ),
       },
       outputSchema: {
         result: z.string(),
         contentTypes: z.array(z.enum(["text", "image"])),
         imageCount: z.number().int().nonnegative(),
+        imageContent: z.array(z.object({
+          type: z.literal("image"),
+          data: z.string(),
+          mimeType: z.string(),
+        })).optional(),
+        imageContentOmissionReason: z.literal("size_limit").optional(),
         executorErrorBoundary: z.literal("executor").optional(),
         executorCorrelationId: z.string().regex(/^[0-9a-f]{8}$/).optional(),
       },
       _meta: {},
       annotations: EXECUTOR_CALL_ANNOTATIONS,
     },
-    async ({ path, arguments: toolArguments, timeoutMs }) => {
+    async ({ path, arguments: toolArguments, timeoutMs, includeImageContent }) => {
       try {
         const response = await invokeExecutorTool({
           path,
@@ -614,7 +624,6 @@ function registerExecutorCallTool(server: McpServer): void {
         });
         const result = contentText(response.content);
         const contentTypes = response.content.map((item) => item.type);
-        const imageCount = response.content.filter((item) => item.type === "image").length;
 
         return {
           content: response.content,
@@ -622,7 +631,7 @@ function registerExecutorCallTool(server: McpServer): void {
           structuredContent: {
             result,
             contentTypes,
-            imageCount,
+            ...projectExecutorImageContent(response.content, { includeImageContent }),
             ...(response.executorInternalError
               ? {
                   executorErrorBoundary: response.executorInternalError.boundary,

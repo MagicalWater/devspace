@@ -11,10 +11,29 @@ const DEFAULT_EXECUTOR_TIMEOUT_MS = 10 * 60 * 1_000;
 const EXECUTOR_TRANSPORT_TIMEOUT_MARGIN_MS = 5_000;
 const EXECUTOR_CANCELLATION_DRAIN_TIMEOUT_MS = 1_000;
 const EXECUTOR_TOOL_ERROR_PREFIX = "__DEVSPACE_EXECUTOR_TOOL_ERROR__:";
+// Bound only the additional structured copy, not the native downstream result.
+const MAX_STRUCTURED_IMAGE_DATA_BYTES = 4 * 1024 * 1024;
 
+type ExecutorImageContent = { type: "image"; data: string; mimeType: string };
 export type ExecutorToolContent =
   | { type: "text"; text: string }
-  | { type: "image"; data: string; mimeType: string };
+  | ExecutorImageContent;
+
+export function projectExecutorImageContent(
+  content: readonly ExecutorToolContent[],
+  options: { includeImageContent?: boolean },
+) {
+  const images = content.filter((item): item is ExecutorImageContent => item.type === "image");
+  const imageCount = images.length;
+  if (!options.includeImageContent) return { imageCount };
+  const dataBytes = images.reduce((total, item) => total + Buffer.byteLength(item.data, "utf8"), 0);
+  if (dataBytes > MAX_STRUCTURED_IMAGE_DATA_BYTES) {
+    // The downstream call already completed. Never turn a successful mutation
+    // into a tool error merely because the optional host projection is too large.
+    return { imageCount, imageContentOmissionReason: "size_limit" as const };
+  }
+  return { imageCount, imageContent: images };
+}
 
 export interface ExecutorToolCallInput {
   path: string;

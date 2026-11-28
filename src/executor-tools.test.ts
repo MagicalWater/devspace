@@ -12,7 +12,33 @@ import {
   parseExecutorDaemonManifest,
   parseExecutorCliOutput,
   parseExecutorToolPath,
+  projectExecutorImageContent,
 } from "./executor-tools.js";
+
+test("optional structured image projection preserves all native images or explicitly omits the whole oversized batch", () => {
+  const first = { type: "image" as const, data: "aGVsbG8=", mimeType: "image/png" };
+  const second = { type: "image" as const, data: "d29ybGQ=", mimeType: "image/jpeg" };
+  const content = [{ type: "text" as const, text: "done" }, first, second];
+  assert.deepEqual(projectExecutorImageContent(content, {}), { imageCount: 2 });
+  assert.deepEqual(projectExecutorImageContent(content, { includeImageContent: true }), {
+    imageCount: 2, imageContent: [first, second],
+  });
+  assert.deepEqual(projectExecutorImageContent([], { includeImageContent: true }), {
+    imageCount: 0, imageContent: [],
+  });
+  const large = { ...first, data: "A".repeat(4 * 1024 * 1024) };
+  assert.deepEqual(projectExecutorImageContent([large], { includeImageContent: true }), {
+    imageCount: 1, imageContent: [large],
+  });
+  assert.deepEqual(projectExecutorImageContent(content, { includeImageContent: false }), {
+    imageCount: 2,
+  });
+  const oversized = [large, second];
+  assert.deepEqual(projectExecutorImageContent(oversized, { includeImageContent: true }), {
+    imageCount: 2, imageContentOmissionReason: "size_limit",
+  });
+  assert.equal(oversized[0], large);
+});
 
 test("executor cancellation-aware transport waits for the SDK cancellation send before close", async () => {
   let releaseCancellation!: () => void;
